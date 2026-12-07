@@ -1,8 +1,17 @@
 "use strict";
 
+// Public GitHub API. No token is required for these read-only requests.
+// Unauthenticated calls are limited to 60 per hour per IP address.
 const GITHUB_API = "https://api.github.com";
+
+// GitHub rejects requests that omit a User-Agent header.
 const USER_AGENT = "GitHubProfileReporter";
 
+/**
+ * Thrown when GitHub responds with HTTP 404 for a username.
+ * A custom class lets the caller recognize this case with instanceof
+ * instead of comparing error message strings.
+ */
 class GitHubUserNotFoundError extends Error {
   constructor(username) {
     super(`GitHub user not found: ${username}`);
@@ -11,6 +20,11 @@ class GitHubUserNotFoundError extends Error {
   }
 }
 
+/**
+ * Thrown when GitHub refuses the request because the rate limit is used up.
+ * This is still a completed HTTP response, so it must not be treated as a
+ * network failure, and the request must not be retried in a loop.
+ */
 class GitHubRateLimitError extends Error {
   constructor() {
     super("GitHub rate limit reached. Try again later.");
@@ -18,25 +32,38 @@ class GitHubRateLimitError extends Error {
   }
 }
 
+/**
+ * Builds a profile report for one public GitHub user.
+ * Each `new GitHubReporter(...)` creates a separate instance. The username
+ * lives on that instance as this.username, so one reporter cannot change
+ * the username or the report of another.
+ */
 class GitHubReporter {
   constructor(username) {
     this.username = username;
   }
 
+  /**
+   * Fetches the profile and the recent repositories, then returns a plain
+   * report object. That object is data only. It is not a GitHubReporter.
+   */
   async getReport() {
     const headers = {
       "User-Agent": USER_AGENT,
       Accept: "application/vnd.github+json",
     };
 
+    // encodeURIComponent keeps an unexpected character in the username
+    // from breaking the URL.
     const profileUrl = `${GITHUB_API}/users/${encodeURIComponent(this.username)}`;
     const reposUrl = `${profileUrl}/repos?per_page=10&sort=updated`;
 
-    // The profile and repository endpoints do not depend on each other,
-    // so both requests start together. Promise.all keeps the result order
-    // aligned with this array even if one response arrives first.
-    // fetch() fulfills for an HTTP error such as 404. response.ok is checked
-    // below before either body is read with response.json().
+    // These two endpoints do not need each other's results, so both requests
+    // start together. Promise.all puts the responses back in this same order
+    // even when one request finishes first.
+    //
+    // await fetch() gives the HTTP response (status and headers), not the
+    // parsed body. A 404 still fulfills fetch(); it does not reject it.
     const [profileResponse, reposResponse] = await Promise.all([
       fetch(profileUrl, { headers }),
       fetch(reposUrl, { headers }),
@@ -49,11 +76,14 @@ class GitHubReporter {
       throw new GitHubUserNotFoundError(this.username);
     }
 
+    // response.ok is false for every status outside 200-299. Check it
+    // before response.json(), or a failed request could be printed as a report.
     if (!profileResponse.ok || !reposResponse.ok) {
       const status = !profileResponse.ok ? profileResponse.status : reposResponse.status;
       throw new Error(`GitHub returned HTTP ${status} for ${this.username}.`);
     }
 
+    // response.json() is a second promise. It reads the body and parses JSON.
     const profile = await profileResponse.json();
     const repositories = await reposResponse.json();
 
@@ -64,7 +94,14 @@ class GitHubReporter {
     return this.buildReport(profile, repositories);
   }
 
+  /**
+   * Turns the GitHub payloads into the fields the report displays.
+   * Counts here describe only the repositories in this response (at most 10),
+   * which can be fewer than profile.public_repos.
+   */
   buildReport(profile, repositories) {
+    // map() runs this callback immediately, once per repository.
+    // A missing language comes back as null, so the report uses a readable label.
     const shownRepositories = repositories.map((repo) => ({
       name: repo.name,
       language: repo.language || "No language listed",
@@ -72,11 +109,16 @@ class GitHubReporter {
       url: repo.html_url,
     }));
 
+    // reduce() walks the list and keeps a running total. The 0 is the starting sum.
     const totalStars = shownRepositories.reduce((sum, repo) => sum + repo.stars, 0);
 
+    // let, because the variable is replaced when a repository has more stars.
+    // The languages array itself is const: we push into it, we do not reassign it.
     let mostStarredRepository = null;
     const languages = [];
 
+    // This forEach callback is synchronous. It runs now, during buildReport,
+    // unlike a .then() callback, which runs later when a promise settles.
     shownRepositories.forEach((repo) => {
       if (mostStarredRepository === null || repo.stars > mostStarredRepository.stars) {
         mostStarredRepository = repo;
@@ -88,6 +130,8 @@ class GitHubReporter {
       }
     });
 
+    // Copy the array before sorting so the recently-updated order above stays intact.
+    // slice(0, 3) keeps at most three, including when fewer than three were returned.
     const topThree = [...shownRepositories]
       .sort((first, second) => second.stars - first.stars)
       .slice(0, 3);
@@ -107,6 +151,10 @@ class GitHubReporter {
     };
   }
 
+  /**
+   * Returns the report as text. Printing stays in the calling code so this
+   * method can be reused without writing to the console itself.
+   */
   formatReport(report) {
     const divider = "============================================";
     const thinDivider = "--------------------------------------------";
@@ -172,6 +220,11 @@ class GitHubReporter {
   }
 }
 
+/**
+ * GitHub signals a used-up limit with status 403 or 429 and
+ * x-ratelimit-remaining set to 0. Both conditions are required.
+ * headers.get() returns a string, so the comparison is "0", not the number 0.
+ */
 function throwIfRateLimited(response) {
   const remaining = response.headers.get("x-ratelimit-remaining");
   const statusIsLimited = response.status === 403 || response.status === 429;
@@ -181,6 +234,11 @@ function throwIfRateLimited(response) {
   }
 }
 
+/**
+ * A rejected fetch() means the request never completed. Node reports that
+ * as a TypeError, often with a network code on error.cause.
+ * An HTTP 404 or 403 is not this case: those requests did complete.
+ */
 function isNetworkFailure(error) {
   if (error instanceof TypeError) {
     return true;
@@ -200,6 +258,7 @@ function isNetworkFailure(error) {
   return networkCodes.includes(code);
 }
 
+// One star reads better than "1 stars". Every other count keeps the plural.
 function formatStarCount(stars) {
   if (stars === 1) {
     return "1 star";
@@ -208,6 +267,15 @@ function formatStarCount(stars) {
   return `${stars} stars`;
 }
 
+/**
+ * Runs one reporter and always prints a closing line.
+ * try handles the successful report. catch prints a useful message and
+ * hides the stack trace. finally runs after both success and failure.
+ *
+ * The "Fetching..." line is printed before await, so it appears while the
+ * request is still pending. await pauses this function without blocking
+ * the rest of the program in a loop.
+ */
 async function runReportAttempt(reporter) {
   console.log(`Fetching public GitHub data for ${reporter.username}...`);
   console.log("");
@@ -230,6 +298,14 @@ async function runReportAttempt(reporter) {
   }
 }
 
+/**
+ * Starts the program. The two reporters run one after another so the
+ * reports stay in a fixed order. Each reporter still fetches its own
+ * profile and repositories in parallel.
+ *
+ * process.argv[0] is node, argv[1] is this file, and argv[2] onward
+ * are the usernames typed after `node main.js`.
+ */
 async function main() {
   const firstUsername = process.argv[2] || "Yohannes";
   const secondUsername = process.argv[3] || "Abel";
@@ -241,6 +317,7 @@ async function main() {
   await runReportAttempt(reporter2);
 }
 
+// A rejection that escapes main() would otherwise crash the process.
 main().catch(() => {
   console.log("Could not reach GitHub. Check your connection.");
 });
